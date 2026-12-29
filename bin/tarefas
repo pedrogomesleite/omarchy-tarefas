@@ -12,6 +12,7 @@ import contextlib
 import datetime
 import fcntl
 import hashlib
+import html
 import json
 import os
 import re
@@ -28,6 +29,8 @@ LIMITE_TEXTO = 2000
 LIMITE_NOTAS = 5000
 TENTATIVAS = 5
 ESPERA_TRAVA = 4.0
+
+PASTA_PLUGIN = Path(__file__).resolve().parent.parent
 
 LINHA_TAREFA = re.compile(r"^([ \t]*)((?:[-*+]|\d+[.)])[ \t]+)\[(.)\]([ \t]+)(.*)$")
 CERCA = re.compile(r"^[ \t]*(`{3,}|~{3,})")
@@ -596,6 +599,21 @@ class Motor:
 
         self.altera(self.dominio(nome).arquivo(arquivo), transforma)
 
+    def em_andamento(self, nome, texto):
+        """
+        Procura uma atividade EM_ANDAMENTO pela descrição.
+
+        @param nome vault
+        @param texto descrição exata, sem contar espaços nas pontas
+        @return tupla (nome do vault, arquivo relativo, chave)
+        @throws Falha quando nenhuma corresponde
+        """
+        descrito = descreve(self.dominio(nome))
+        for tarefa in descrito["tarefas"]:
+            if not tarefa["concluida"] and tarefa["texto"] == texto.strip():
+                return descrito["nome"], tarefa["arquivo"], tarefa["chave"]
+        raise Falha("tarefa_mudou")
+
     def mover(self, nome, arquivo, chave, antes):
         """
         Reordena uma atividade de primeiro nível, com tudo o que há dentro dela.
@@ -777,6 +795,82 @@ def configuracao_da_barra():
         return {}
 
 
+def le_textos(idioma):
+    """
+    @param idioma código configurado, ou vazio para seguir o sistema
+    @return textos da interface nesse idioma, com o inglês como reserva
+    """
+    textos = {}
+    for codigo in ("en", idioma or os.environ.get("LANG", "")[:2]):
+        if re.fullmatch(r"[A-Za-z-]+", codigo):
+            with contextlib.suppress(OSError, ValueError):
+                textos.update(json.loads((PASTA_PLUGIN / "i18n" / f"{codigo}.json").read_text("utf-8")))
+    return textos
+
+
+def notifica(titulo, corpo, botoes=(), dados=()):
+    """
+    Mostra uma notificação do Omarchy e retorna na hora. Com botões, ela fica na
+    tela até ser clicada ou fechada; quem executa o comando do botão é o shell.
+
+    @param titulo primeira linha
+    @param corpo texto livre, que nunca é interpretado como marcação
+    @param botoes tuplas (rótulo, comando); o primeiro também vale para o clique fora dos botões
+    @param dados argumentos acrescentados ao comando de cada botão
+    @throws Falha quando a notificação não pôde ser mostrada
+    """
+    comando = ["omarchy-notification-send", "--app-name", "Tarefas", "-g", "󰝖", "-u", "normal"]
+    comando += ["--sticky"] if botoes else []
+    comando += [titulo, html.escape(corpo)]
+    for rotulo, palavras in botoes:
+        comando += ["--action", rotulo, *palavras]
+    comando += ["--with", *dados] if dados else []
+    try:
+        subprocess.run(comando, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.SubprocessError) as erro:
+        raise Falha("notificacao") from erro
+
+
+def avisa_resolvida(motor, textos, opcoes):
+    """
+    Avisa que uma atividade foi resolvida, com um botão para marcá-la como concluída.
+
+    @param motor operações sobre a pasta configurada
+    @param textos textos da interface
+    @param opcoes opções interpretadas, com `dominio` e `texto`
+    """
+    nome, arquivo, chave = motor.em_andamento(opcoes.dominio, opcoes.texto)
+    legivel = re.sub(r"\[\[(?:[^\[\]|]+\|)?([^\[\]|]+)\]\]", r"\1", opcoes.texto.strip())
+    programa = [str(PASTA_PLUGIN / "bin" / "tarefas"), "--pasta", str(motor.raiz), "--arquivo", motor.nome_arquivo]
+    botoes = [
+        (textos["resolvida.ver"], [*programa, "mostrar"]),
+        (textos["resolvida.concluir"], [*programa, "concluir-avisada"]),
+    ]
+    notifica(textos["resolvida.titulo"], f"{nome}: {legivel}", botoes, [nome, arquivo, chave])
+
+
+def conclui_avisada(motor, textos, opcoes):
+    """
+    Responde ao botão da notificação. Como não há quem leia a saída, uma falha
+    vira outra notificação.
+
+    @param motor operações sobre a pasta configurada
+    @param textos textos da interface
+    @param opcoes opções interpretadas, com `dominio`, `origem` e `chave`
+    """
+    try:
+        motor.marcar(opcoes.dominio, opcoes.origem, opcoes.chave, True)
+    except (Falha, OSError) as erro:
+        codigo = erro.codigo if isinstance(erro, Falha) else "sistema"
+        detalhe = erro.detalhe if isinstance(erro, Falha) else str(erro)
+        if codigo in ("tarefa_mudou", "arquivo_sumiu", "dominio_desconhecido"):
+            mensagem = textos["resolvida.mudou"]
+        else:
+            mensagem = textos.get("erro." + codigo, textos["erro.sistema"]).replace("%1", detalhe)
+        notifica(textos["resolvida.falha"], mensagem)
+        raise
+
+
 def le_argumentos(argumentos):
     """
     @param argumentos argumentos da linha de comando
@@ -790,8 +884,17 @@ def le_argumentos(argumentos):
     adicionar = comandos.add_parser("adicionar", help="registra uma atividade")
     adicionar.add_argument("dominio")
     adicionar.add_argument("texto")
-    for nome in ("concluir", "reabrir"):
-        comando = comandos.add_parser(nome, help=f"{nome} uma atividade")
+    avisar = comandos.add_parser("avisar", help="notifica que uma atividade foi resolvida, com botão para concluir")
+    avisar.add_argument("dominio")
+    avisar.add_argument("texto", help="descrição exata de uma atividade em andamento")
+    ajudas = {
+        "concluir": "conclui uma atividade",
+        "reabrir": "reabre uma atividade",
+        "concluir-avisada": "uso interno: botão de concluir da notificação",
+        "mostrar": "uso interno: botão de ver da notificação",
+    }
+    for nome, ajuda in ajudas.items():
+        comando = comandos.add_parser(nome, help=ajuda)
         comando.add_argument("dominio")
         comando.add_argument("origem")
         comando.add_argument("chave")
@@ -820,7 +923,7 @@ def executa(opcoes):
     @param opcoes opções interpretadas
     @return dicionário de resposta, ou texto quando pedido em resumo
     """
-    barra = {} if opcoes.pasta is not None and opcoes.arquivo is not None else configuracao_da_barra()
+    barra = configuracao_da_barra()
     pasta = opcoes.pasta if opcoes.pasta is not None else str(barra.get("pasta") or "")
     arquivo = opcoes.arquivo if opcoes.arquivo is not None else str(barra.get("arquivo") or "")
     motor = Motor(pasta, arquivo)
@@ -836,6 +939,13 @@ def executa(opcoes):
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        return {"ok": True}
+    if comando == "mostrar":
+        subprocess.run(["omarchy-shell", ID_PLUGIN, "open"], check=False, stdout=subprocess.DEVNULL)
+        return {"ok": True}
+    if comando in ("avisar", "concluir-avisada"):
+        responde = avisa_resolvida if comando == "avisar" else conclui_avisada
+        responde(motor, le_textos(str(barra.get("idioma") or "")), opcoes)
         return {"ok": True}
     if comando == "adicionar":
         motor.adicionar(opcoes.dominio, opcoes.texto)

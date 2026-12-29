@@ -33,11 +33,17 @@ Other programs can add tasks:
 omarchy-shell io.github.pedrogomesleite.tarefas adicionar "Vault" "Review [[Note]]"
 ```
 
+A script or AI agent can report a task as solved. The notification has a button to mark it as completed, stays until clicked or closed, and never blocks the caller:
+
+```bash
+~/.config/omarchy/plugins/io.github.pedrogomesleite.tarefas/bin/tarefas avisar "Vault" "Exact task text"
+```
+
 The shell does not tell plugins about shutdown. To archive then, call `bin/tarefas limpar --resumo` from your own shutdown script.
 
 ## Dependencies
 
-All included in Omarchy: `python3`, `inotifywait`, `notify-send`, `xdg-open`. Obsidian is only needed to open notes. The plugin does not use the network.
+All included in Omarchy: `python3`, `inotifywait`, `omarchy-notification-send`, `notify-send`, `xdg-open`. Obsidian is only needed to open notes. The plugin does not use the network.
 
 ## Remove
 

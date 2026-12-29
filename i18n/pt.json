@@ -22,5 +22,11 @@
   "erro.link_invalido": "Link inválido: %1",
   "erro.vault_fora_do_obsidian": "O Obsidian ainda não conhece o vault %1. Abra a pasta dele uma vez no Obsidian.",
   "erro.sistema": "Não foi possível concluir: %1",
-  "aviso.ilegivel": "Não foi possível ler: %1"
+  "aviso.ilegivel": "Não foi possível ler: %1",
+  "resolvida.titulo": "Atividade resolvida",
+  "resolvida.ver": "Ver",
+  "resolvida.concluir": "Marcar como concluída",
+  "resolvida.falha": "Atividade não marcada",
+  "resolvida.mudou": "Ela mudou ou já foi concluída. Confira no painel.",
+  "erro.notificacao": "Não foi possível mostrar a notificação."
 }

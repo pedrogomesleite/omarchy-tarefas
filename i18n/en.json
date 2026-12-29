@@ -22,5 +22,11 @@
   "erro.link_invalido": "Invalid link: %1",
   "erro.vault_fora_do_obsidian": "Obsidian does not know the vault %1 yet. Open its folder in Obsidian once.",
   "erro.sistema": "Could not finish: %1",
-  "aviso.ilegivel": "Could not read: %1"
+  "aviso.ilegivel": "Could not read: %1",
+  "resolvida.titulo": "Task solved",
+  "resolvida.ver": "View",
+  "resolvida.concluir": "Mark as completed",
+  "resolvida.falha": "Task not marked",
+  "resolvida.mudou": "It was changed or is already completed. Check the panel.",
+  "erro.notificacao": "Could not show the notification."
 }

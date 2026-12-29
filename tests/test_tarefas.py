@@ -198,6 +198,34 @@ class TestaMotor(unittest.TestCase):
             self.motor.endereco("Beta", "Nota")
         self.assertEqual(erro.exception.codigo, "vault_fora_do_obsidian")
 
+    def comando(self, *argumentos):
+        """
+        Executa a linha de comando sobre os vaults de teste, sem notificar de verdade.
+
+        @param argumentos comando e seus argumentos
+        @return tupla (código de saída, comandos de notificação enviados)
+        """
+        with mock.patch.object(motor.subprocess, "run") as enviado, mock.patch("builtins.print"):
+            codigo = motor.principal(["--pasta", str(self.raiz), "--arquivo", "Tarefas.md", *argumentos])
+        return codigo, [chamada.args[0] for chamada in enviado.call_args_list]
+
+    def test_aviso_com_botao_de_concluir(self):
+        self.arquivo.write_text("- [x] igual\n- [ ] igual\n- [ ] ver [[N|<b>nota]]\n")
+        codigo, enviados = self.comando("avisar", "alfa", "ver [[N|<b>nota]]")
+        self.assertEqual((codigo, len(enviados)), (0, 1))
+        self.assertIn("Alfa: ver &lt;b&gt;nota", enviados[0])
+        self.assertIn("--sticky", enviados[0])
+        dados = enviados[0][enviados[0].index("--with") + 1 :]
+        self.assertEqual(self.comando("concluir-avisada", *dados), (0, []))
+        self.assertTrue(self.arquivo.read_text().endswith("- [x] ver [[N|<b>nota]]\n"))
+        codigo, enviados = self.comando("concluir-avisada", *dados)
+        self.assertEqual((codigo, len(enviados)), (1, 1))
+        self.assertNotIn("--action", enviados[0])
+
+    def test_aviso_de_atividade_inexistente_nao_notifica(self):
+        self.arquivo.write_text("- [x] feita\n")
+        self.assertEqual(self.comando("avisar", "Alfa", "feita"), (1, []))
+
     def test_configuracao_pendente(self):
         for pasta, arquivo in (("", "Tarefas.md"), (self.raiz, " ")):
             with self.assertRaises(motor.Falha) as erro:

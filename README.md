@@ -71,6 +71,14 @@ omarchy-shell io.github.pedrogomesleite.tarefas adicionar "Vault" "Revisar [[Not
 
 Sem o shell rodando, `bin/tarefas adicionar "Vault" "Texto"` grava direto no arquivo. Veja `bin/tarefas --help`.
 
+## Avisar que uma atividade foi resolvida
+
+```bash
+~/.config/omarchy/plugins/io.github.pedrogomesleite.tarefas/bin/tarefas avisar "Vault" "Descrição exata da atividade"
+```
+
+Mostra uma notificação com os botões **Ver**, que abre o painel, e **Marcar como concluída**. O comando termina na hora, sem esperar o clique, e a notificação fica na tela até ser clicada ou fechada. Fechá-la não muda nada. Se a atividade tiver mudado ou já estiver concluída, o botão não altera o arquivo e avisa. Serve para scripts e agentes de IA.
+
 ## Guardar as concluídas ao desligar
 
 O shell não avisa os plugins sobre o desligamento, então isso cabe a um script de desligamento seu, com:
@@ -89,7 +97,7 @@ O plugin não acessa a rede.
 
 ## Dependências
 
-Já vêm no Omarchy: `python3` (só a biblioteca padrão), `inotifywait` (`inotify-tools`), `notify-send` e `xdg-open`. O Obsidian é necessário apenas para abrir notas.
+Já vêm no Omarchy: `python3` (só a biblioteca padrão), `inotifywait` (`inotify-tools`), `omarchy-notification-send`, `notify-send` e `xdg-open`. O Obsidian é necessário apenas para abrir notas.
 
 ## Remover
 
