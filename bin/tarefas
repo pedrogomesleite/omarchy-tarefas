@@ -1,0 +1,872 @@
+#!/usr/bin/python3 -I
+"""
+Motor do plugin Tarefas: lê e altera listas de atividades em Markdown.
+
+Toda escrita relê o arquivo sob trava, aplica a mudança sobre o conteúdo atual e
+troca o arquivo de forma atômica, então edições feitas no Obsidian ou por um
+`git pull` entre a leitura da tela e o clique não são sobrescritas.
+"""
+
+import argparse
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from pathlib import Path
+
+ID_PLUGIN = "io.github.pedrogomesleite.tarefas"
+PASTA_CONCLUIDAS = ".done"
+LIMITE_TEXTO = 2000
+LIMITE_NOTAS = 5000
+TENTATIVAS = 5
+ESPERA_TRAVA = 4.0
+
+LINHA_TAREFA = re.compile(r"^([ \t]*)((?:[-*+]|\d+[.)])[ \t]+)\[(.)\]([ \t]+)(.*)$")
+CERCA = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+NOME_DIA = re.compile(r"^(\d{2})-(\d{2})-(\d{4})\.md$")
+
+
+class Falha(Exception):
+    """
+    Erro esperado, informado à interface por um código.
+
+    @param codigo identificador traduzido pela interface
+    @param detalhe complemento opcional, como um nome ou caminho
+    """
+
+    def __init__(self, codigo, detalhe=""):
+        super().__init__(codigo)
+        self.codigo = codigo
+        self.detalhe = detalhe
+
+
+class Mudou(Exception):
+    """O arquivo mudou entre a leitura e a escrita; a operação deve recomeçar."""
+
+
+class Tarefa:
+    """
+    Uma atividade dentro de um arquivo.
+
+    @param linha índice da linha da atividade
+    @param recuo largura do recuo, com tabulação valendo 4
+    @param concluida se a caixa está marcada
+    @param texto descrição, sem a caixa
+    @param chave identificador estável enquanto a linha não mudar
+    """
+
+    def __init__(self, linha, recuo, concluida, texto, chave):
+        self.linha = linha
+        self.recuo = recuo
+        self.concluida = concluida
+        self.texto = texto
+        self.chave = chave
+        self.fim = linha + 1
+        self.nivel = 0
+
+
+def separa_linhas(conteudo):
+    """
+    Divide o texto preservando os fins de linha originais.
+
+    @param conteudo texto completo do arquivo
+    @return lista de linhas, cada uma com o seu fim de linha
+    """
+    partes = conteudo.split("\n")
+    linhas = [parte + "\n" for parte in partes[:-1]]
+    return linhas + [partes[-1]] if partes[-1] else linhas
+
+
+def largura_recuo(linha):
+    """
+    @param linha linha do arquivo
+    @return largura do espaço inicial, com tabulação valendo 4
+    """
+    miolo = linha.lstrip(" \t")
+    return len(linha[: len(linha) - len(miolo)].expandtabs(4))
+
+
+def le_tarefas(linhas):
+    """
+    Encontra as atividades, ignorando frontmatter e blocos de código.
+
+    @param linhas linhas do arquivo
+    @return lista de Tarefa em ordem, com nível e fim do bloco calculados
+    """
+    tarefas = []
+    repetidas = {}
+    cerca = ""
+    frontmatter = bool(linhas) and linhas[0].strip() == "---"
+    for numero, bruta in enumerate(linhas):
+        linha = bruta.rstrip("\r\n")
+        if frontmatter:
+            frontmatter = numero == 0 or linha.strip() != "---"
+            continue
+        marca = CERCA.match(linha)
+        if cerca:
+            if marca and marca[1][0] == cerca[0] and len(marca[1]) >= len(cerca):
+                cerca = ""
+            continue
+        if marca:
+            cerca = marca[1]
+            continue
+        achada = LINHA_TAREFA.match(linha)
+        if not achada:
+            continue
+        ocorrencia = repetidas.get(linha, 0)
+        repetidas[linha] = ocorrencia + 1
+        chave = hashlib.sha256(f"{linha}\0{ocorrencia}".encode()).hexdigest()[:16]
+        tarefas.append(
+            Tarefa(numero, largura_recuo(linha), achada[3] in "xX", achada[5].strip(), chave)
+        )
+    pais = []
+    for tarefa in tarefas:
+        tarefa.fim = fim_do_bloco(linhas, tarefa)
+        while pais and tarefa.linha >= pais[-1].fim:
+            pais.pop()
+        tarefa.nivel = len(pais)
+        pais.append(tarefa)
+    return tarefas
+
+
+def fim_do_bloco(linhas, tarefa):
+    """
+    Um bloco é a atividade mais as linhas seguintes com recuo maior que o dela.
+
+    @param linhas linhas do arquivo
+    @param tarefa atividade que abre o bloco
+    @return índice da primeira linha fora do bloco
+    """
+    fim = tarefa.linha + 1
+    for numero in range(tarefa.linha + 1, len(linhas)):
+        if not linhas[numero].strip():
+            continue
+        if largura_recuo(linhas[numero]) <= tarefa.recuo:
+            break
+        fim = numero + 1
+    return fim
+
+
+def acha(tarefas, chave):
+    """
+    @param tarefas atividades do arquivo
+    @param chave identificador recebido da interface
+    @return a atividade correspondente
+    @throws Falha quando ela não existe mais
+    """
+    for tarefa in tarefas:
+        if tarefa.chave == chave:
+            return tarefa
+    raise Falha("tarefa_mudou")
+
+
+def marca(linha, concluida):
+    """
+    @param linha linha de uma atividade
+    @param concluida novo estado
+    @return a mesma linha com a caixa marcada ou desmarcada
+    """
+    corpo = linha.rstrip("\r\n")
+    achada = LINHA_TAREFA.match(corpo)
+    posicao = achada.start(3)
+    return linha[:posicao] + ("x" if concluida else " ") + linha[posicao + 1 :]
+
+
+def termina_em_linha(linhas):
+    """
+    @param linhas linhas de um trecho
+    @return as mesmas linhas, com fim de linha garantido na última
+    """
+    if linhas and not linhas[-1].endswith("\n"):
+        return linhas[:-1] + [linhas[-1] + "\n"]
+    return list(linhas)
+
+
+def sem_recuo(bloco, recuo):
+    """
+    @param bloco linhas de uma atividade e de seus filhos
+    @param recuo largura a retirar do início de cada linha
+    @return o bloco encostado na margem
+    """
+    if recuo == 0:
+        return termina_em_linha(bloco)
+    resultado = []
+    for linha in bloco:
+        miolo = linha.lstrip(" \t")
+        sobra = max(0, largura_recuo(linha) - recuo)
+        resultado.append(" " * sobra + miolo if miolo.strip() else linha)
+    return termina_em_linha(resultado)
+
+
+def com_tarefa(linhas, bloco):
+    """
+    Insere um bloco depois da última atividade, ou no fim do arquivo.
+
+    @param linhas linhas do arquivo
+    @param bloco linhas a inserir
+    @return novas linhas do arquivo
+    """
+    linhas = termina_em_linha(linhas)
+    tarefas = le_tarefas(linhas)
+    if tarefas:
+        posicao = max(tarefa.fim for tarefa in tarefas)
+        return linhas[:posicao] + bloco + linhas[posicao:]
+    separador = ["\n"] if linhas and linhas[-1].strip() else []
+    return linhas + separador + bloco
+
+
+def separa_concluidas(linhas):
+    """
+    Separa as atividades concluídas. Uma concluída que ainda tem algo em
+    andamento dentro dela fica onde está.
+
+    @param linhas linhas do arquivo
+    @return tupla (linhas restantes, linhas concluídas, quantidade de atividades)
+    """
+    tarefas = le_tarefas(linhas)
+    fora = set()
+    concluidas = []
+    quantidade = 0
+    for tarefa in tarefas:
+        if tarefa.linha in fora or not tarefa.concluida:
+            continue
+        dentro = [t for t in tarefas if tarefa.linha <= t.linha < tarefa.fim]
+        if not all(t.concluida for t in dentro):
+            continue
+        concluidas += sem_recuo(linhas[tarefa.linha : tarefa.fim], tarefa.recuo)
+        fora.update(range(tarefa.linha, tarefa.fim))
+        quantidade += len(dentro)
+    restantes = [linha for numero, linha in enumerate(linhas) if numero not in fora]
+    return restantes, concluidas, quantidade
+
+
+def le_bytes(caminho):
+    """
+    @param caminho arquivo a ler
+    @return conteúdo, ou None se o arquivo não existe
+    """
+    try:
+        return Path(caminho).read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def decodifica(conteudo, caminho):
+    """
+    @param conteudo bytes lidos, ou None
+    @param caminho arquivo de origem, para a mensagem de erro
+    @return linhas do arquivo
+    @throws Falha quando o arquivo não é UTF-8
+    """
+    try:
+        return separa_linhas((conteudo or b"").decode("utf-8"))
+    except UnicodeDecodeError as erro:
+        raise Falha("codificacao", str(caminho)) from erro
+
+
+def grava_tudo(mudancas):
+    """
+    Grava vários arquivos. Os temporários são preparados antes de qualquer troca
+    e as trocas seguem a ordem recebida: quem recebe a atividade vem antes de
+    quem a perde, para que uma falha no meio nunca apague nada.
+
+    @param mudancas lista de (caminho, bytes esperados no disco ou None, novas linhas)
+    @throws Mudou quando algum arquivo não está mais como foi lido
+    """
+    prontos = []
+    try:
+        for caminho, esperado, linhas in mudancas:
+            real = Path(os.path.realpath(caminho))
+            real.parent.mkdir(exist_ok=True)
+            descritor, temporario = tempfile.mkstemp(prefix=".tarefas-", suffix=".tmp", dir=real.parent)
+            prontos.append((temporario, real, esperado))
+            with os.fdopen(descritor, "wb") as arquivo:
+                arquivo.write("".join(linhas).encode("utf-8"))
+                arquivo.flush()
+                os.fsync(arquivo.fileno())
+            os.chmod(temporario, real.stat().st_mode & 0o777 if real.exists() else 0o644)
+        if any(le_bytes(real) != esperado for _, real, esperado in prontos):
+            raise Mudou()
+        for temporario, real, _ in prontos:
+            os.replace(temporario, real)
+            sincroniza_pasta(real.parent)
+    finally:
+        for temporario, _, _ in prontos:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporario)
+
+
+def sincroniza_pasta(pasta):
+    """
+    Leva ao disco a troca de nome de um arquivo.
+
+    @param pasta diretório onde a troca aconteceu
+    """
+    descritor = os.open(pasta, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descritor)
+    finally:
+        os.close(descritor)
+
+
+@contextlib.contextmanager
+def trava(raiz):
+    """
+    Impede duas escritas simultâneas. Se a pasta for sincronizada pelo
+    vaults-sync, usa também a trava dele, para não escrever durante um pull.
+
+    @param raiz pasta configurada
+    @throws Falha quando a trava não é liberada a tempo
+    """
+    estado = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "omarchy-tarefas"
+    estado.mkdir(parents=True, exist_ok=True)
+    caminhos = [estado / "trava"]
+    externa = raiz / ".git" / "vaults-sync.lock"
+    if externa.is_file():
+        caminhos.append(externa)
+    limite = time.monotonic() + ESPERA_TRAVA
+    abertas = []
+    try:
+        for caminho in caminhos:
+            arquivo = open(caminho, "a", encoding="utf-8")
+            abertas.append(arquivo)
+            while True:
+                try:
+                    fcntl.flock(arquivo, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as erro:
+                    if time.monotonic() > limite:
+                        raise Falha("ocupado") from erro
+                    time.sleep(0.05)
+        yield
+    finally:
+        for arquivo in reversed(abertas):
+            arquivo.close()
+
+
+class Dominio:
+    """
+    Um vault e os arquivos de atividades dentro dele.
+
+    @param caminho pasta do vault
+    @param nome nome mostrado na aba
+    """
+
+    def __init__(self, caminho, nome):
+        self.caminho = caminho
+        self.nome = nome
+        self.arquivos = []
+
+    def relativo(self, caminho):
+        """
+        @param caminho arquivo dentro do vault
+        @return caminho relativo ao vault
+        """
+        return caminho.relative_to(self.caminho).as_posix()
+
+    def arquivo(self, relativo):
+        """
+        @param relativo caminho recebido da interface
+        @return caminho completo, somente se for um arquivo de atividades conhecido
+        @throws Falha quando não é
+        """
+        for caminho in self.arquivos:
+            if self.relativo(caminho) == relativo:
+                return caminho
+        raise Falha("arquivo_sumiu", relativo)
+
+    def dias(self):
+        """
+        @return lista de (data, caminho) dos arquivos de concluídas, do mais novo ao mais antigo
+        """
+        achados = []
+        for pasta in sorted({caminho.parent / PASTA_CONCLUIDAS for caminho in self.pastas()}):
+            if not pasta.is_dir():
+                continue
+            for caminho in pasta.iterdir():
+                partes = NOME_DIA.match(caminho.name)
+                if partes and caminho.is_file():
+                    achados.append(((partes[3], partes[2], partes[1]), caminho))
+        return sorted(achados, key=lambda item: (item[0], str(item[1])), reverse=True)
+
+    def pastas(self):
+        """
+        @return arquivos de atividades, mais o principal mesmo que ainda não exista
+        """
+        return [*self.arquivos, self.principal] if self.principal not in self.arquivos else self.arquivos
+
+    principal = None
+
+
+def procura_dominios(raiz, nome_arquivo):
+    """
+    Procura vaults e arquivos de atividades recursivamente, sem entrar em pastas ocultas.
+
+    @param raiz pasta de um vault ou de vários
+    @param nome_arquivo nome dos arquivos de atividades
+    @return lista de Dominio em ordem alfabética
+    @throws Falha quando a pasta não existe
+    """
+    if not raiz.is_dir():
+        raise Falha("pasta_inexistente", str(raiz))
+    vaults = []
+    encontrados = []
+    for pasta, subpastas, arquivos in os.walk(raiz):
+        atual = Path(pasta)
+        if ".obsidian" in subpastas:
+            vaults.append(atual)
+        subpastas[:] = sorted(s for s in subpastas if not s.startswith(".") and s != "node_modules")
+        if nome_arquivo in arquivos:
+            encontrados.append(atual / nome_arquivo)
+    dominios = {}
+    for vault in vaults:
+        dominios[vault] = Dominio(vault, vault.name)
+    for caminho in encontrados:
+        dono = next((p for p in caminho.parents if p in vaults and p.is_relative_to(raiz)), None)
+        if dono is None:
+            partes = caminho.relative_to(raiz).parts
+            dono = raiz / partes[0] if len(partes) > 1 else raiz
+        dominios.setdefault(dono, Dominio(dono, dono.name)).arquivos.append(caminho)
+    nomes = [d.nome for d in dominios.values()]
+    for dominio in dominios.values():
+        if nomes.count(dominio.nome) > 1 and dominio.caminho != raiz:
+            dominio.nome = dominio.caminho.relative_to(raiz).as_posix()
+        dominio.arquivos.sort(key=lambda c: (len(c.parts), str(c)))
+        dominio.principal = dominio.arquivos[0] if dominio.arquivos else dominio.caminho / nome_arquivo
+    return sorted(dominios.values(), key=lambda d: d.nome.casefold())
+
+
+def descreve(dominio):
+    """
+    @param dominio vault a descrever
+    @return dicionário com o que a interface mostra do vault
+    """
+    tarefas = []
+    avisos = []
+    for caminho in dominio.arquivos:
+        relativo = dominio.relativo(caminho)
+        try:
+            lidas = le_tarefas(decodifica(le_bytes(caminho), caminho))
+        except (Falha, OSError):
+            avisos.append(relativo)
+            continue
+        for tarefa in lidas:
+            tarefas.append(
+                {
+                    "chave": tarefa.chave,
+                    "arquivo": relativo,
+                    "texto": tarefa.texto,
+                    "concluida": tarefa.concluida,
+                    "nivel": tarefa.nivel,
+                }
+            )
+    dias = {}
+    for data, caminho in dominio.dias():
+        try:
+            lidas = le_tarefas(decodifica(le_bytes(caminho), caminho))
+        except (Falha, OSError):
+            avisos.append(dominio.relativo(caminho))
+            continue
+        for tarefa in lidas:
+            dias.setdefault(" ".join(reversed(data)), []).append(
+                {
+                    "chave": tarefa.chave,
+                    "arquivo": dominio.relativo(caminho),
+                    "texto": tarefa.texto,
+                    "nivel": tarefa.nivel,
+                }
+            )
+    return {
+        "nome": dominio.nome,
+        "emAndamento": sum(not t["concluida"] for t in tarefas),
+        "tarefas": tarefas,
+        "concluidas": sum(len(itens) for itens in dias.values()),
+        "dias": [{"dia": dia, "itens": itens} for dia, itens in dias.items()],
+        "avisos": avisos,
+    }
+
+
+class Motor:
+    """
+    Operações sobre as atividades de uma pasta de vaults.
+
+    @param raiz pasta configurada
+    @param nome_arquivo nome dos arquivos de atividades
+    @throws Falha quando a configuração está pendente ou é inválida
+    """
+
+    def __init__(self, raiz, nome_arquivo):
+        nome = nome_arquivo.strip()
+        if not str(raiz).strip() or not nome:
+            raise Falha("configuracao_pendente")
+        nome = nome if nome.lower().endswith(".md") else nome + ".md"
+        if "/" in nome or nome.startswith("."):
+            raise Falha("nome_invalido", nome)
+        self.raiz = Path(os.path.realpath(os.path.expanduser(str(raiz).strip())))
+        self.nome_arquivo = nome
+
+    def dominios(self):
+        """@return os vaults encontrados na pasta configurada"""
+        return procura_dominios(self.raiz, self.nome_arquivo)
+
+    def dominio(self, nome):
+        """
+        @param nome nome do vault, sem diferenciar maiúsculas
+        @return o vault
+        @throws Falha quando ele não existe
+        """
+        candidatos = self.dominios()
+        for igual in (lambda d: d.nome == nome, lambda d: d.nome.casefold() == nome.casefold()):
+            for dominio in candidatos:
+                if igual(dominio):
+                    return dominio
+        raise Falha("dominio_desconhecido", nome)
+
+    def estado(self):
+        """@return tudo o que a interface mostra"""
+        return [descreve(dominio) for dominio in self.dominios()]
+
+    def repete(self, operacao):
+        """
+        Executa a operação sob trava, recomeçando do conteúdo atual se um
+        arquivo mudar no meio.
+
+        @param operacao função sem argumentos
+        @return o que a operação devolver
+        """
+        with trava(self.raiz):
+            for _ in range(TENTATIVAS):
+                try:
+                    return operacao()
+                except Mudou:
+                    time.sleep(0.05)
+        raise Falha("ocupado")
+
+    def altera(self, caminho, transforma):
+        """
+        @param caminho arquivo a alterar
+        @param transforma função que recebe as linhas atuais e devolve as novas
+        """
+
+        def operacao():
+            atual = le_bytes(caminho)
+            linhas = decodifica(atual, caminho)
+            novas = transforma(linhas)
+            if novas != linhas:
+                grava_tudo([(caminho, atual, novas)])
+
+        self.repete(operacao)
+
+    def adicionar(self, nome, texto):
+        """
+        Registra uma atividade EM_ANDAMENTO no arquivo principal do vault,
+        criando-o se for preciso.
+
+        @param nome vault
+        @param texto descrição da atividade
+        """
+        limpo = re.sub(r"[\x00-\x1f\x7f\u0085  ]+", " ", texto).strip()
+        limpo = re.sub(r"^[-*+] \[.\]\s+", "", limpo)
+        if not limpo:
+            raise Falha("texto_vazio")
+        if len(limpo) > LIMITE_TEXTO:
+            raise Falha("texto_longo")
+        dominio = self.dominio(nome)
+        self.altera(dominio.principal, lambda linhas: com_tarefa(linhas, [f"- [ ] {limpo}\n"]))
+
+    def marcar(self, nome, arquivo, chave, concluida):
+        """
+        @param nome vault
+        @param arquivo caminho relativo do arquivo da atividade
+        @param chave identificador da atividade
+        @param concluida True para CONCLUIDA, False para EM_ANDAMENTO
+        """
+
+        def transforma(linhas):
+            alvo = acha(le_tarefas(linhas), chave)
+            return linhas[: alvo.linha] + [marca(linhas[alvo.linha], concluida)] + linhas[alvo.linha + 1 :]
+
+        self.altera(self.dominio(nome).arquivo(arquivo), transforma)
+
+    def mover(self, nome, arquivo, chave, antes):
+        """
+        Reordena uma atividade de primeiro nível, com tudo o que há dentro dela.
+
+        @param nome vault
+        @param arquivo caminho relativo do arquivo
+        @param chave atividade movida
+        @param antes atividade que deve ficar logo depois, ou vazio para ir ao fim
+        """
+
+        def transforma(linhas):
+            linhas = termina_em_linha(linhas)
+            tarefas = le_tarefas(linhas)
+            origem = acha(tarefas, chave)
+            if origem.nivel:
+                raise Falha("tarefa_mudou")
+            if antes:
+                destino = acha(tarefas, antes)
+                if destino.nivel:
+                    raise Falha("tarefa_mudou")
+                posicao = destino.linha
+            else:
+                posicao = max(tarefa.fim for tarefa in tarefas)
+            if origem.linha <= posicao <= origem.fim:
+                return linhas
+            bloco = linhas[origem.linha : origem.fim]
+            if posicao < origem.linha:
+                return linhas[:posicao] + bloco + linhas[posicao : origem.linha] + linhas[origem.fim :]
+            return linhas[: origem.linha] + linhas[origem.fim : posicao] + bloco + linhas[posicao:]
+
+        self.altera(self.dominio(nome).arquivo(arquivo), transforma)
+
+    def limpar(self, nome=""):
+        """
+        Passa as atividades concluídas para `.done/dd-mm-yyyy.md`, ao lado do
+        arquivo de origem, acrescentando ao arquivo do dia se ele já existir.
+
+        @param nome vault, ou vazio para todos
+        @return quantidade de atividades arquivadas
+        """
+        dominios = [self.dominio(nome)] if nome else self.dominios()
+        dia = datetime.date.today().strftime("%d-%m-%Y") + ".md"
+        total = 0
+        for dominio in dominios:
+            for caminho in dominio.arquivos:
+                total += self.repete(lambda origem=caminho: self.arquiva(origem, dia))
+        return total
+
+    def arquiva(self, origem, dia):
+        """
+        @param origem arquivo de atividades
+        @param dia nome do arquivo do dia
+        @return quantidade de atividades arquivadas
+        """
+        destino = origem.parent / PASTA_CONCLUIDAS / dia
+        atual = le_bytes(origem)
+        restantes, concluidas, quantidade = separa_concluidas(decodifica(atual, origem))
+        if not concluidas:
+            return 0
+        anterior = le_bytes(destino)
+        acumulado = termina_em_linha(decodifica(anterior, destino)) + concluidas
+        grava_tudo([(destino, anterior, acumulado), (origem, atual, restantes)])
+        return quantidade
+
+    def restaurar(self, nome, arquivo, chave):
+        """
+        Devolve uma atividade concluída ao arquivo de origem, EM_ANDAMENTO.
+
+        @param nome vault
+        @param arquivo caminho relativo do arquivo do dia, dentro de `.done`
+        @param chave identificador da atividade
+        """
+        dominio = self.dominio(nome)
+        dia = next((c for _, c in dominio.dias() if dominio.relativo(c) == arquivo), None)
+        if dia is None:
+            raise Falha("arquivo_sumiu", arquivo)
+        destino = dia.parent.parent / self.nome_arquivo
+
+        def operacao():
+            guardado = le_bytes(dia)
+            linhas = decodifica(guardado, dia)
+            alvo = acha(le_tarefas(linhas), chave)
+            bloco = sem_recuo(linhas[alvo.linha : alvo.fim], alvo.recuo)
+            bloco[0] = marca(bloco[0], False)
+            atual = le_bytes(destino)
+            novas = com_tarefa(decodifica(atual, destino), bloco)
+            sobra = linhas[: alvo.linha] + linhas[alvo.fim :]
+            grava_tudo([(destino, atual, novas), (dia, guardado, sobra)])
+            if not "".join(sobra).strip():
+                dia.unlink()
+
+        self.repete(operacao)
+
+    def notas(self, nome):
+        """
+        @param nome vault
+        @return nomes de notas como se escrevem em um link do Obsidian
+        """
+        dominio = self.dominio(nome)
+        caminhos = [c.with_suffix("") for c in arquivos_do_vault(dominio.caminho) if c.suffix.lower() == ".md"]
+        contagem = {}
+        for caminho in caminhos:
+            contagem[caminho.name.casefold()] = contagem.get(caminho.name.casefold(), 0) + 1
+        nomes = [c.name if contagem[c.name.casefold()] == 1 else c.as_posix() for c in caminhos]
+        return sorted(nomes, key=str.casefold)[:LIMITE_NOTAS]
+
+    def endereco(self, nome, alvo):
+        """
+        Resolve um link do Obsidian. Uma nota que ainda não existe é criada pelo
+        Obsidian, como ao clicar no link dentro dele.
+
+        @param nome vault
+        @param alvo conteúdo do link, como `Nota` ou `Pasta/Nota#Título`
+        @return endereço obsidian:// correspondente
+        @throws Falha quando o link é inválido ou o vault não está no Obsidian
+        """
+        dominio = self.dominio(nome)
+        nota, separador, secao = alvo.strip().partition("#")
+        nota = nota.strip().strip("/")
+        if ".." in nota.split("/") or not (nota or secao):
+            raise Falha("link_invalido", alvo)
+        vault = vault_no_obsidian(dominio)
+        if not nota:
+            nota = dominio.relativo(dominio.principal)
+        procurada = nota.casefold()
+        achadas = []
+        for caminho in arquivos_do_vault(dominio.caminho):
+            for candidato in (caminho.as_posix(), caminho.with_suffix("").as_posix() if caminho.suffix.lower() == ".md" else ""):
+                candidato = candidato.casefold()
+                if candidato == procurada or candidato.endswith("/" + procurada):
+                    achadas.append(caminho)
+                    break
+        if achadas:
+            relativo = min(achadas, key=lambda c: (c.as_posix().casefold() not in (procurada, procurada + ".md"), len(c.parts), str(c)))
+            campos = {"vault": vault, "file": relativo.as_posix() + separador + secao}
+            return "obsidian://open?" + urllib.parse.urlencode(campos, quote_via=urllib.parse.quote)
+        return "obsidian://new?" + urllib.parse.urlencode({"vault": vault, "file": nota}, quote_via=urllib.parse.quote)
+
+
+def arquivos_do_vault(vault):
+    """
+    @param vault pasta do vault
+    @return caminhos relativos de todos os arquivos visíveis
+    """
+    achados = []
+    for pasta, subpastas, arquivos in os.walk(vault):
+        subpastas[:] = [s for s in subpastas if not s.startswith(".") and s != "node_modules"]
+        base = Path(pasta).relative_to(vault)
+        achados += [base / nome for nome in arquivos if not nome.startswith(".")]
+    return achados
+
+
+def vault_no_obsidian(dominio):
+    """
+    @param dominio vault procurado
+    @return identificador do vault na lista do Obsidian, ou o nome se não houver lista
+    @throws Falha quando o Obsidian ainda não conhece o vault
+    """
+    configuracao = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "obsidian/obsidian.json"
+    try:
+        vaults = json.loads(configuracao.read_text("utf-8")).get("vaults", {})
+    except (OSError, ValueError, AttributeError):
+        return dominio.nome
+    for identificador, vault in vaults.items():
+        if os.path.realpath(vault.get("path", "")) == str(dominio.caminho):
+            return identificador
+    raise Falha("vault_fora_do_obsidian", dominio.nome)
+
+
+def configuracao_da_barra():
+    """
+    @return opções do plugin no shell.json do Omarchy, ou vazio
+    """
+    caminho = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "omarchy/shell.json"
+    try:
+        secoes = json.loads(caminho.read_text("utf-8"))["bar"]["layout"].values()
+        return next((e for secao in secoes for e in secao if e.get("id") == ID_PLUGIN), {})
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return {}
+
+
+def le_argumentos(argumentos):
+    """
+    @param argumentos argumentos da linha de comando
+    @return opções interpretadas
+    """
+    analisador = argparse.ArgumentParser(prog="tarefas", description="Atividades em Markdown, separadas por vault.")
+    analisador.add_argument("--pasta", help="pasta do vault ou dos vaults (sem ela, vale a configurada na barra)")
+    analisador.add_argument("--arquivo", help="nome dos arquivos de atividades (sem ele, vale o configurado na barra)")
+    comandos = analisador.add_subparsers(dest="comando", required=True)
+    comandos.add_parser("estado", help="mostra tudo em JSON")
+    adicionar = comandos.add_parser("adicionar", help="registra uma atividade")
+    adicionar.add_argument("dominio")
+    adicionar.add_argument("texto")
+    for nome in ("concluir", "reabrir"):
+        comando = comandos.add_parser(nome, help=f"{nome} uma atividade")
+        comando.add_argument("dominio")
+        comando.add_argument("origem")
+        comando.add_argument("chave")
+    mover = comandos.add_parser("mover", help="reordena uma atividade")
+    mover.add_argument("dominio")
+    mover.add_argument("origem")
+    mover.add_argument("chave")
+    mover.add_argument("antes", nargs="?", default="")
+    limpar = comandos.add_parser("limpar", help="arquiva as concluídas em .done")
+    limpar.add_argument("dominio", nargs="?", default="")
+    limpar.add_argument("--resumo", action="store_true", help="mostra só a quantidade")
+    restaurar = comandos.add_parser("restaurar", help="traz de volta uma concluída")
+    restaurar.add_argument("dominio")
+    restaurar.add_argument("origem")
+    restaurar.add_argument("chave")
+    notas = comandos.add_parser("notas", help="lista as notas de um vault")
+    notas.add_argument("dominio")
+    abrir = comandos.add_parser("abrir", help="abre uma nota no Obsidian")
+    abrir.add_argument("dominio")
+    abrir.add_argument("alvo")
+    return analisador.parse_args(argumentos)
+
+
+def executa(opcoes):
+    """
+    @param opcoes opções interpretadas
+    @return dicionário de resposta, ou texto quando pedido em resumo
+    """
+    barra = {} if opcoes.pasta is not None and opcoes.arquivo is not None else configuracao_da_barra()
+    pasta = opcoes.pasta if opcoes.pasta is not None else str(barra.get("pasta") or "")
+    arquivo = opcoes.arquivo if opcoes.arquivo is not None else str(barra.get("arquivo") or "")
+    motor = Motor(pasta, arquivo)
+    comando = opcoes.comando
+    if comando == "notas":
+        return {"ok": True, "notas": motor.notas(opcoes.dominio)}
+    if comando == "abrir":
+        endereco = motor.endereco(opcoes.dominio, opcoes.alvo)
+        subprocess.Popen(
+            ["xdg-open", endereco],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return {"ok": True}
+    if comando == "adicionar":
+        motor.adicionar(opcoes.dominio, opcoes.texto)
+    elif comando in ("concluir", "reabrir"):
+        motor.marcar(opcoes.dominio, opcoes.origem, opcoes.chave, comando == "concluir")
+    elif comando == "mover":
+        motor.mover(opcoes.dominio, opcoes.origem, opcoes.chave, opcoes.antes)
+    elif comando == "restaurar":
+        motor.restaurar(opcoes.dominio, opcoes.origem, opcoes.chave)
+    elif comando == "limpar":
+        quantidade = motor.limpar(opcoes.dominio)
+        if opcoes.resumo:
+            return f"tarefas arquivadas: {quantidade}"
+    return {"ok": True, "dominios": motor.estado()}
+
+
+def principal(argumentos):
+    """
+    @param argumentos argumentos da linha de comando
+    @return código de saída do processo
+    """
+    opcoes = le_argumentos(argumentos)
+    try:
+        resposta = executa(opcoes)
+    except Falha as falha:
+        resposta = {"ok": False, "erro": falha.codigo, "detalhe": falha.detalhe}
+    except OSError as erro:
+        resposta = {"ok": False, "erro": "sistema", "detalhe": str(erro)}
+    print(resposta if isinstance(resposta, str) else json.dumps(resposta, ensure_ascii=False))
+    return 0 if isinstance(resposta, str) or resposta["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(principal(sys.argv[1:]))
