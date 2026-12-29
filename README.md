@@ -4,7 +4,7 @@ Lista de atividades na barra do [Omarchy](https://omarchy.org), feita para vault
 
 ![Painel com as atividades e com as concluídas](preview.png)
 
-- Uma aba por vault, com a quantidade em andamento.
+- Uma aba por vault, com a quantidade em andamento, e uma segunda linha de abas para os domínios (pastas) dentro dele.
 - Links `[[nota]]`, `[[nota#título|apelido]]`, `[texto](endereço)` e endereços soltos são clicáveis. Notas abrem no Obsidian; se a nota não existe, ele a cria.
 - Ao digitar `[[` no campo, aparecem as notas do vault.
 - Arraste uma atividade para mudar a ordem.
@@ -51,6 +51,7 @@ Cada vault precisa ter sido aberto ao menos uma vez no Obsidian para que os link
 | Abrir ou fechar | clique no ícone | `Esc` fecha |
 | Concluir ou reabrir | clique no círculo | setas e `Enter` |
 | Trocar de vault | clique na aba | `Tab` |
+| Ver um só domínio, ou todos de novo | clique na aba | `←` `→` |
 | Nova atividade | campo de texto | `n` |
 | Reordenar | arraste | `Ctrl` + setas |
 | Ver as concluídas | clique no contador | `c` |
@@ -59,12 +60,29 @@ Cada vault precisa ter sido aberto ao menos uma vez no Obsidian para que os link
 
 Uma atividade concluída continua na lista até ser guardada, e só então entra no contador. O dia é o de quando foi guardada. Uma concluída com subtarefas em andamento espera por elas. Pastas com ponto não aparecem no Obsidian.
 
-Se um vault tem vários arquivos de atividades, a aba mostra todos juntos e as novas vão para o mais próximo da raiz do vault.
+## Domínios dentro de um vault
+
+Cada pasta de primeiro nível que tenha um arquivo de atividades vira um domínio do vault:
+
+```text
+Casa/
+├── Tarefas.md            Geral
+├── Jardim/Tarefas.md     Jardim
+└── Reforma/Tarefas.md    Reforma
+```
+
+- Para criar um domínio, crie a pasta com um arquivo de atividades, que pode estar vazio.
+- Com só o vault selecionado, aparecem todas as atividades, separadas por domínio em ordem alfabética. As da raiz do vault ficam em "Geral".
+- Com um domínio selecionado, a lista, o contador, a vassoura e as novas atividades valem só para ele. Sem nenhum, as novas vão para "Geral".
+- As concluídas ficam separadas por dia e, dentro do dia, por domínio. Cada domínio tem a própria pasta `.done`.
+- Arquivos em subpastas mais fundas contam para o domínio da pasta de primeiro nível.
+- Uma atividade só pode ser arrastada dentro do próprio arquivo.
 
 ## Registrar atividades de outros programas
 
 ```bash
 omarchy-shell io.github.pedrogomesleite.tarefas adicionar "Vault" "Revisar [[Nota]]"
+omarchy-shell io.github.pedrogomesleite.tarefas adicionar "Vault/Domínio" "Revisar [[Nota]]"
 ```
 
 É a chamada entre processos (IPC) do shell do Omarchy, e serve para scripts, atalhos e outros plugins. Responde `ok` ou o motivo da recusa. Também existem `limpar`, `atualizar`, `open`, `close` e `toggle`.

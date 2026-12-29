@@ -166,6 +166,36 @@ class TestaMotor(unittest.TestCase):
         self.motor.mover("Alfa", "Tarefas.md", self.chave("a"), self.chave("c"))
         self.assertEqual(self.arquivo.read_text(), "- [ ] b\n- [ ] a\n  - [ ] a1\n- [ ] c\n")
 
+    def test_areas(self):
+        for area, texto in (("Zelo", "- [x] z\n"), ("Água", ""), ("Notas", None)):
+            (self.raiz / "Alfa" / area).mkdir()
+            if texto is not None:
+                (self.raiz / "Alfa" / area / "Tarefas.md").write_text(texto)
+        self.motor.adicionar("alfa/agua", "a")
+        self.motor.adicionar("Alfa", "geral")
+        self.assertEqual([(a["nome"], a["emAndamento"]) for a in self.alfa()["areas"]], [("Água", 1), ("Zelo", 0)])
+        self.assertEqual([(t["area"], t["texto"]) for t in self.alfa()["tarefas"]], [("", "geral"), ("Zelo", "z"), ("Água", "a")])
+        self.assertEqual(self.alfa()["emAndamento"], 2)
+        self.motor.marcar("Alfa", "Tarefas.md", self.chave("geral"), True)
+        self.assertEqual(self.motor.limpar("Alfa/Zelo"), 1)
+        self.assertEqual(self.motor.limpar(), 1)
+        self.assertTrue((self.raiz / "Alfa" / "Zelo" / ".done").is_dir())
+        self.assertEqual([i["area"] for i in self.alfa()["dias"][0]["itens"]].count("Zelo"), 1)
+        self.assertEqual([a["concluidas"] for a in self.alfa()["areas"]], [0, 1])
+        self.motor.adicionar("Alfa/Notas", "nova")
+        self.assertEqual((self.raiz / "Alfa" / "Notas" / "Tarefas.md").read_text(), "- [ ] nova\n")
+        with self.assertRaises(motor.Falha) as erro:
+            self.motor.adicionar("Alfa/Inexistente", "x")
+        self.assertEqual(erro.exception.codigo, "area_desconhecida")
+
+    def test_concluidas_sobrevivem_sem_o_arquivo_de_origem(self):
+        pasta = self.raiz / "Alfa" / "Zelo" / ".done"
+        pasta.mkdir(parents=True)
+        (pasta / "01-02-2026.md").write_text("- [x] z\n")
+        item = self.alfa()["dias"][0]["itens"][0]
+        self.motor.restaurar("Alfa", item["arquivo"], item["chave"])
+        self.assertEqual((self.raiz / "Alfa" / "Zelo" / "Tarefas.md").read_text(), "- [ ] z\n")
+
     def test_busca_recursiva_e_por_vault(self):
         fundo = self.raiz / "Alfa" / "x" / "y"
         fundo.mkdir(parents=True)

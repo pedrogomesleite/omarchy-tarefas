@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.pedrogomesleite.tarefas",
   "name": "Tarefas",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "pedrogomesleite",
   "license": "MIT",
-  "description": "To-do list in the bar for Obsidian vaults: one tab per vault, plain Markdown checkboxes, clickable [[links]], drag to reorder and a daily archive of completed tasks.",
+  "description": "To-do list in the bar for Obsidian vaults: one tab per vault and per folder inside it, plain Markdown checkboxes, clickable [[links]], drag to reorder and a daily archive of completed tasks.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "Tarefas",
-    "description": "To-do list for Obsidian vaults, one tab per vault",
+    "description": "To-do list for Obsidian vaults, with tabs per vault and folder",
     "category": "Productivity",
     "allowMultiple": false,
     "defaultSection": "centerBegin",

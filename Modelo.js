@@ -105,28 +105,84 @@ function completa(texto, posicao, nota) {
 }
 
 /**
- * Transforma os dias arquivados em uma lista plana de títulos e atividades.
+ * @param nome nome de vault ou de área
+ * @return nome sem acentos nem maiúsculas, para comparar e ordenar
+ */
+function simplifica(nome) {
+  return String(nome).trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+}
+
+/**
+ * Lista os grupos em que as atividades de um vault são separadas, em ordem de título.
  *
- * @param dias dias vindos do motor, do mais novo ao mais antigo
+ * @param areas áreas do vault
+ * @param geral título do que não está em nenhuma área
+ * @return lista de { area, titulo }, vazia quando o vault não tem áreas
+ */
+function grupos(areas, geral) {
+  if (areas.length === 0) return []
+  var lista = areas.map(function(area) { return { area: area.nome, titulo: area.nome } })
+  lista.push({ area: "", titulo: geral })
+  return lista.sort(function(a, b) {
+    var primeiro = simplifica(a.titulo)
+    var segundo = simplifica(b.titulo)
+    return primeiro < segundo ? -1 : (primeiro > segundo ? 1 : 0)
+  })
+}
+
+/**
+ * Transforma atividades em uma lista plana de títulos de área e atividades.
+ *
+ * @param itens atividades vindas do motor
+ * @param grupos grupos do vault, vazio para não separar
+ * @param area área escolhida, ou vazio para todas
+ * @param interno se os títulos ficam dentro de outro grupo
  * @return linhas com `titulo` ou com os dados da atividade
  */
-function linhasDosDias(dias) {
+function linhasDasTarefas(itens, grupos, area, interno) {
   var linhas = []
-  for (var i = 0; i < dias.length; i++) {
-    linhas.push({ titulo: dias[i].dia, texto: "", arquivo: "", chave: "", nivel: 0 })
-    for (var j = 0; j < dias[i].itens.length; j++) {
-      var item = dias[i].itens[j]
-      linhas.push({ titulo: "", texto: item.texto, arquivo: item.arquivo, chave: item.chave, nivel: item.nivel })
-    }
-  }
+  var separa = area === "" && grupos.length > 0
+  var visiveis = separa ? grupos : [{ area: area, titulo: "" }]
+  visiveis.forEach(function(grupo) {
+    var doGrupo = itens.filter(function(item) { return grupos.length === 0 || item.area === grupo.area })
+    if (doGrupo.length === 0) return
+    if (separa) linhas.push(linhaDeTitulo(grupo.titulo, interno))
+    doGrupo.forEach(function(item) {
+      linhas.push({ titulo: "", interno: false, texto: item.texto, arquivo: item.arquivo, chave: item.chave, nivel: item.nivel, concluida: item.concluida !== false })
+    })
+  })
   return linhas
+}
+
+/**
+ * @param titulo texto do título
+ * @param interno se fica dentro de outro grupo
+ * @return linha de título
+ */
+function linhaDeTitulo(titulo, interno) {
+  return { titulo: titulo, interno: interno, texto: "", arquivo: "", chave: "", nivel: 0, concluida: false }
+}
+
+/**
+ * Transforma os dias arquivados em uma lista plana, separada por dia e por área.
+ *
+ * @param dias dias vindos do motor, do mais novo ao mais antigo
+ * @param grupos grupos do vault, vazio para não separar
+ * @param area área escolhida, ou vazio para todas
+ * @return linhas com `titulo` ou com os dados da atividade
+ */
+function linhasDosDias(dias, grupos, area) {
+  return dias.reduce(function(linhas, dia) {
+    var doDia = linhasDasTarefas(dia.itens, grupos, area, true)
+    return doDia.length === 0 ? linhas : linhas.concat(linhaDeTitulo(dia.dia, false), doDia)
+  }, [])
 }
 
 /**
  * Calcula os pontos onde uma atividade arrastada pode ser solta. Só valem posições
  * entre atividades de primeiro nível do mesmo arquivo.
  *
- * @param tarefas atividades visíveis
+ * @param tarefas linhas visíveis, com atividades e títulos
  * @param origem posição da atividade arrastada
  * @return lista de { linha, antes }: posição visual e chave da atividade seguinte
  */

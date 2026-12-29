@@ -4,7 +4,7 @@ To-do list in the [Omarchy](https://omarchy.org) bar, made for [Obsidian](https:
 
 ![Panel with tasks and completed tasks](preview.png)
 
-One tab per vault, clickable `[[links]]`, note suggestions after typing `[[`, drag to reorder, and an archive of completed tasks in `.done/dd-mm-yyyy.md` next to the source file.
+One tab per vault plus a second row for the domains (folders) inside it, clickable `[[links]]`, note suggestions after typing `[[`, drag to reorder, and an archive of completed tasks in `.done/dd-mm-yyyy.md` next to the source file.
 
 ## Install
 
@@ -25,12 +25,15 @@ omarchy bar set io.github.pedrogomesleite.tarefas arquivo "FILE.md"
 
 ## Usage
 
-Click the icon to open the panel, a circle to complete a task, the counter to see completed tasks and one of those to bring it back. The broom moves completed tasks to `.done`. Keyboard: arrows, `Enter`, `Tab` (vault), `n` (new), `c` (completed), `Ctrl` + arrows (reorder), `Esc`.
+Each top-level folder of a vault that has a task file, even an empty one, is a domain. With only the vault selected you see every task grouped by domain, and tasks at the vault root go under "General". With a domain selected, the list, the counter, the broom and new tasks apply to it alone. Completed tasks are grouped by day, then by domain.
+
+Click the icon to open the panel, a circle to complete a task, the counter to see completed tasks and one of those to bring it back. The broom moves completed tasks to `.done`. Keyboard: arrows, `Enter`, `Tab` (vault), `←` `→` (domain), `n` (new), `c` (completed), `Ctrl` + arrows (reorder), `Esc`.
 
 Other programs can add tasks:
 
 ```bash
 omarchy-shell io.github.pedrogomesleite.tarefas adicionar "Vault" "Review [[Note]]"
+omarchy-shell io.github.pedrogomesleite.tarefas adicionar "Vault/Domain" "Review [[Note]]"
 ```
 
 A script or AI agent can report a task as solved. The notification has a button to mark it as completed, stays until clicked or closed, and never blocks the caller:

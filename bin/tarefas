@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.parse
 from pathlib import Path
 
@@ -355,18 +356,41 @@ def trava(raiz):
             arquivo.close()
 
 
+def simplifica(nome):
+    """
+    @param nome nome de vault ou de área
+    @return nome sem acentos nem maiúsculas, para comparar
+    """
+    decomposto = unicodedata.normalize("NFD", nome.strip().casefold())
+    return "".join(letra for letra in decomposto if not unicodedata.combining(letra))
+
+
+def area_de(relativo):
+    """
+    Uma área é uma pasta de primeiro nível do vault.
+
+    @param relativo caminho de um arquivo, relativo ao vault
+    @return nome da área, ou vazio para o que não está em nenhuma
+    """
+    partes = Path(relativo).parts
+    return partes[0] if len(partes) > 1 and partes[0] != PASTA_CONCLUIDAS else ""
+
+
 class Dominio:
     """
     Um vault e os arquivos de atividades dentro dele.
 
     @param caminho pasta do vault
     @param nome nome mostrado na aba
+    @param nome_arquivo nome dos arquivos de atividades
     """
 
-    def __init__(self, caminho, nome):
+    def __init__(self, caminho, nome, nome_arquivo):
         self.caminho = caminho
         self.nome = nome
+        self.principal = caminho / nome_arquivo
         self.arquivos = []
+        self.arquivadas = []
 
     def relativo(self, caminho):
         """
@@ -391,22 +415,33 @@ class Dominio:
         @return lista de (data, caminho) dos arquivos de concluídas, do mais novo ao mais antigo
         """
         achados = []
-        for pasta in sorted({caminho.parent / PASTA_CONCLUIDAS for caminho in self.pastas()}):
-            if not pasta.is_dir():
-                continue
+        for pasta in self.arquivadas:
             for caminho in pasta.iterdir():
                 partes = NOME_DIA.match(caminho.name)
                 if partes and caminho.is_file():
                     achados.append(((partes[3], partes[2], partes[1]), caminho))
         return sorted(achados, key=lambda item: (item[0], str(item[1])), reverse=True)
 
-    def pastas(self):
+    def areas(self):
         """
-        @return arquivos de atividades, mais o principal mesmo que ainda não exista
+        @return pastas de primeiro nível com arquivo de atividades ou com concluídas
         """
-        return [*self.arquivos, self.principal] if self.principal not in self.arquivos else self.arquivos
+        caminhos = [*self.arquivos, *(pasta / PASTA_CONCLUIDAS for pasta in self.arquivadas)]
+        return sorted({area_de(self.relativo(caminho)) for caminho in caminhos} - {""}, key=simplifica)
 
-    principal = None
+    def pasta_da_area(self, nome):
+        """
+        @param nome área, sem diferenciar maiúsculas nem acentos, ou vazio para o próprio vault
+        @return tupla (nome da área, pasta)
+        @throws Falha quando a pasta não existe
+        """
+        if not nome:
+            return "", self.caminho
+        pastas = [p for p in self.caminho.iterdir() if p.is_dir() and not p.name.startswith(".")]
+        for pasta in sorted(pastas, key=lambda p: (p.name != nome, p.name)):
+            if simplifica(pasta.name) == simplifica(nome):
+                return pasta.name, pasta
+        raise Falha("area_desconhecida", nome)
 
 
 def procura_dominios(raiz, nome_arquivo):
@@ -422,28 +457,39 @@ def procura_dominios(raiz, nome_arquivo):
         raise Falha("pasta_inexistente", str(raiz))
     vaults = []
     encontrados = []
+    arquivadas = []
     for pasta, subpastas, arquivos in os.walk(raiz):
         atual = Path(pasta)
         if ".obsidian" in subpastas:
             vaults.append(atual)
+        if PASTA_CONCLUIDAS in subpastas:
+            arquivadas.append(atual / PASTA_CONCLUIDAS)
         subpastas[:] = sorted(s for s in subpastas if not s.startswith(".") and s != "node_modules")
         if nome_arquivo in arquivos:
             encontrados.append(atual / nome_arquivo)
     dominios = {}
     for vault in vaults:
-        dominios[vault] = Dominio(vault, vault.name)
+        dominios[vault] = Dominio(vault, vault.name, nome_arquivo)
+
+    def dono_de(caminho):
+        """@return vault mais próximo, ou a pasta de primeiro nível fora de vaults"""
+        for pai in caminho.parents:
+            if pai in vaults:
+                return pai
+        partes = caminho.relative_to(raiz).parts
+        return raiz / partes[0] if len(partes) > 1 else raiz
+
     for caminho in encontrados:
-        dono = next((p for p in caminho.parents if p in vaults and p.is_relative_to(raiz)), None)
-        if dono is None:
-            partes = caminho.relative_to(raiz).parts
-            dono = raiz / partes[0] if len(partes) > 1 else raiz
-        dominios.setdefault(dono, Dominio(dono, dono.name)).arquivos.append(caminho)
+        dono = dono_de(caminho)
+        dominios.setdefault(dono, Dominio(dono, dono.name, nome_arquivo)).arquivos.append(caminho)
+    for pasta in arquivadas:
+        if dono_de(pasta) in dominios:
+            dominios[dono_de(pasta)].arquivadas.append(pasta)
     nomes = [d.nome for d in dominios.values()]
     for dominio in dominios.values():
         if nomes.count(dominio.nome) > 1 and dominio.caminho != raiz:
             dominio.nome = dominio.caminho.relative_to(raiz).as_posix()
         dominio.arquivos.sort(key=lambda c: (len(c.parts), str(c)))
-        dominio.principal = dominio.arquivos[0] if dominio.arquivos else dominio.caminho / nome_arquivo
     return sorted(dominios.values(), key=lambda d: d.nome.casefold())
 
 
@@ -466,6 +512,7 @@ def descreve(dominio):
                 {
                     "chave": tarefa.chave,
                     "arquivo": relativo,
+                    "area": area_de(relativo),
                     "texto": tarefa.texto,
                     "concluida": tarefa.concluida,
                     "nivel": tarefa.nivel,
@@ -483,12 +530,21 @@ def descreve(dominio):
                 {
                     "chave": tarefa.chave,
                     "arquivo": dominio.relativo(caminho),
+                    "area": area_de(dominio.relativo(caminho)),
                     "texto": tarefa.texto,
                     "nivel": tarefa.nivel,
                 }
             )
     return {
         "nome": dominio.nome,
+        "areas": [
+            {
+                "nome": area,
+                "emAndamento": sum(t["area"] == area and not t["concluida"] for t in tarefas),
+                "concluidas": sum(i["area"] == area for itens in dias.values() for i in itens),
+            }
+            for area in dominio.areas()
+        ],
         "emAndamento": sum(not t["concluida"] for t in tarefas),
         "tarefas": tarefas,
         "concluidas": sum(len(itens) for itens in dias.values()),
@@ -522,16 +578,29 @@ class Motor:
 
     def dominio(self, nome):
         """
-        @param nome nome do vault, sem diferenciar maiúsculas
+        @param nome nome do vault, sem diferenciar maiúsculas nem acentos
         @return o vault
         @throws Falha quando ele não existe
         """
         candidatos = self.dominios()
-        for igual in (lambda d: d.nome == nome, lambda d: d.nome.casefold() == nome.casefold()):
+        for igual in (lambda d: d.nome == nome, lambda d: simplifica(d.nome) == simplifica(nome)):
             for dominio in candidatos:
                 if igual(dominio):
                     return dominio
         raise Falha("dominio_desconhecido", nome)
+
+    def local(self, nome):
+        """
+        @param nome vault, ou vault e área separados por barra
+        @return tupla (vault, nome da área ou vazio, pasta)
+        @throws Falha quando um dos dois não existe
+        """
+        with contextlib.suppress(Falha):
+            dominio = self.dominio(nome)
+            return dominio, "", dominio.caminho
+        vault, separador, area = nome.rpartition("/")
+        dominio = self.dominio(vault if separador else nome)
+        return dominio, *dominio.pasta_da_area(area)
 
     def estado(self):
         """@return tudo o que a interface mostra"""
@@ -570,10 +639,10 @@ class Motor:
 
     def adicionar(self, nome, texto):
         """
-        Registra uma atividade EM_ANDAMENTO no arquivo principal do vault,
+        Registra uma atividade EM_ANDAMENTO no arquivo do vault ou da área,
         criando-o se for preciso.
 
-        @param nome vault
+        @param nome vault, ou vault e área separados por barra
         @param texto descrição da atividade
         """
         limpo = re.sub(r"[\x00-\x1f\x7f\u0085  ]+", " ", texto).strip()
@@ -582,8 +651,8 @@ class Motor:
             raise Falha("texto_vazio")
         if len(limpo) > LIMITE_TEXTO:
             raise Falha("texto_longo")
-        dominio = self.dominio(nome)
-        self.altera(dominio.principal, lambda linhas: com_tarefa(linhas, [f"- [ ] {limpo}\n"]))
+        _, _, pasta = self.local(nome)
+        self.altera(pasta / self.nome_arquivo, lambda linhas: com_tarefa(linhas, [f"- [ ] {limpo}\n"]))
 
     def marcar(self, nome, arquivo, chave, concluida):
         """
@@ -603,13 +672,16 @@ class Motor:
         """
         Procura uma atividade EM_ANDAMENTO pela descrição.
 
-        @param nome vault
+        @param nome vault, ou vault e área separados por barra
         @param texto descrição exata, sem contar espaços nas pontas
         @return tupla (nome do vault, arquivo relativo, chave)
         @throws Falha quando nenhuma corresponde
         """
-        descrito = descreve(self.dominio(nome))
+        dominio, area, _ = self.local(nome)
+        descrito = descreve(dominio)
         for tarefa in descrito["tarefas"]:
+            if area not in ("", tarefa["area"]):
+                continue
             if not tarefa["concluida"] and tarefa["texto"] == texto.strip():
                 return descrito["nome"], tarefa["arquivo"], tarefa["chave"]
         raise Falha("tarefa_mudou")
@@ -651,14 +723,16 @@ class Motor:
         Passa as atividades concluídas para `.done/dd-mm-yyyy.md`, ao lado do
         arquivo de origem, acrescentando ao arquivo do dia se ele já existir.
 
-        @param nome vault, ou vazio para todos
+        @param nome vault, vault e área separados por barra, ou vazio para todos
         @return quantidade de atividades arquivadas
         """
-        dominios = [self.dominio(nome)] if nome else self.dominios()
+        locais = [self.local(nome)] if nome else [(d, "", d.caminho) for d in self.dominios()]
         dia = datetime.date.today().strftime("%d-%m-%Y") + ".md"
         total = 0
-        for dominio in dominios:
+        for dominio, area, _ in locais:
             for caminho in dominio.arquivos:
+                if area not in ("", area_de(dominio.relativo(caminho))):
+                    continue
                 total += self.repete(lambda origem=caminho: self.arquiva(origem, dia))
         return total
 
@@ -840,13 +914,14 @@ def avisa_resolvida(motor, textos, opcoes):
     @param opcoes opções interpretadas, com `dominio` e `texto`
     """
     nome, arquivo, chave = motor.em_andamento(opcoes.dominio, opcoes.texto)
+    local = "/".join(filter(None, (nome, area_de(arquivo))))
     legivel = re.sub(r"\[\[(?:[^\[\]|]+\|)?([^\[\]|]+)\]\]", r"\1", opcoes.texto.strip())
     programa = [str(PASTA_PLUGIN / "bin" / "tarefas"), "--pasta", str(motor.raiz), "--arquivo", motor.nome_arquivo]
     botoes = [
         (textos["resolvida.ver"], [*programa, "mostrar"]),
         (textos["resolvida.concluir"], [*programa, "concluir-avisada"]),
     ]
-    notifica(textos["resolvida.titulo"], f"{nome}: {legivel}", botoes, [nome, arquivo, chave])
+    notifica(textos["resolvida.titulo"], f"{local}: {legivel}", botoes, [nome, arquivo, chave])
 
 
 def conclui_avisada(motor, textos, opcoes):
@@ -863,7 +938,7 @@ def conclui_avisada(motor, textos, opcoes):
     except (Falha, OSError) as erro:
         codigo = erro.codigo if isinstance(erro, Falha) else "sistema"
         detalhe = erro.detalhe if isinstance(erro, Falha) else str(erro)
-        if codigo in ("tarefa_mudou", "arquivo_sumiu", "dominio_desconhecido"):
+        if codigo in ("tarefa_mudou", "arquivo_sumiu", "dominio_desconhecido", "area_desconhecida"):
             mensagem = textos["resolvida.mudou"]
         else:
             mensagem = textos.get("erro." + codigo, textos["erro.sistema"]).replace("%1", detalhe)
@@ -882,10 +957,10 @@ def le_argumentos(argumentos):
     comandos = analisador.add_subparsers(dest="comando", required=True)
     comandos.add_parser("estado", help="mostra tudo em JSON")
     adicionar = comandos.add_parser("adicionar", help="registra uma atividade")
-    adicionar.add_argument("dominio")
+    adicionar.add_argument("dominio", help="vault, ou vault/área")
     adicionar.add_argument("texto")
     avisar = comandos.add_parser("avisar", help="notifica que uma atividade foi resolvida, com botão para concluir")
-    avisar.add_argument("dominio")
+    avisar.add_argument("dominio", help="vault, ou vault/área")
     avisar.add_argument("texto", help="descrição exata de uma atividade em andamento")
     ajudas = {
         "concluir": "conclui uma atividade",
@@ -904,7 +979,7 @@ def le_argumentos(argumentos):
     mover.add_argument("chave")
     mover.add_argument("antes", nargs="?", default="")
     limpar = comandos.add_parser("limpar", help="arquiva as concluídas em .done")
-    limpar.add_argument("dominio", nargs="?", default="")
+    limpar.add_argument("dominio", nargs="?", default="", help="vault, ou vault/área; sem ele, todos")
     limpar.add_argument("--resumo", action="store_true", help="mostra só a quantidade")
     restaurar = comandos.add_parser("restaurar", help="traz de volta uma concluída")
     restaurar.add_argument("dominio")

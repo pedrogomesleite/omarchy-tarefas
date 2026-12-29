@@ -5,7 +5,7 @@ import qs.Ui
 import "Modelo.js" as Modelo
 
 /**
- * Conteúdo do painel: abas por vault, atividades, campo de nova atividade e a
+ * Conteúdo do painel: abas por vault e por domínio dentro dele, atividades, campo de nova atividade e a
  * gaveta de concluídas, que sobe e ocupa a área das atividades.
  */
 Item {
@@ -20,6 +20,7 @@ Item {
   readonly property Item teclas: teclado
 
   property string escolhido: ""
+  property string areaEscolhida: ""
   property bool gaveta: false
   property int cursor: -1
   property int origem: -1
@@ -30,8 +31,15 @@ Item {
     var vaults = dados.dominios
     return vaults.find(function(vault) { return vault.nome === escolhido }) || vaults[0] || null
   }
-  readonly property var tarefas: dominio ? dominio.tarefas : []
-  readonly property var concluidas: dominio ? Modelo.linhasDosDias(dominio.dias) : []
+  readonly property var areas: dominio ? dominio.areas : []
+  /** Domínio selecionado dentro do vault, ou null quando todos aparecem. */
+  readonly property var area: areas.find(function(area) { return area.nome === areaEscolhida }) || null
+  readonly property string nomeDaArea: area ? area.nome : ""
+  /** Onde as novas atividades entram, no formato aceito pelo motor. */
+  readonly property string local: !dominio ? "" : (area ? dominio.nome + "/" + area.nome : dominio.nome)
+  readonly property var grupos: Modelo.grupos(areas, textos.t("geral"))
+  readonly property var tarefas: dominio ? Modelo.linhasDasTarefas(dominio.tarefas, grupos, nomeDaArea, false) : []
+  readonly property var concluidas: dominio ? Modelo.linhasDosDias(dominio.dias, grupos, nomeDaArea) : []
   readonly property color cor: Commons.Color.popups.text
   readonly property string aviso: {
     if (dados.erro) return mensagem(dados.erro)
@@ -75,17 +83,41 @@ Item {
   function adiciona() {
     var texto = campo.text.trim()
     if (texto === "" || !dominio) return
-    irAoFim.vault = dominio.nome
+    irAoFim.local = local
+    irAoFim.arquivo = (area ? area.nome + "/" : "") + dados.nomeDoArquivo
     irAoFim.quantidade = tarefas.length
-    pede("adicionar", [texto])
+    dados.envia(["adicionar", "--", local, texto])
     campo.clear()
   }
 
-  /** Troca de aba. */
+  /** Passa para a aba de um vault, com todos os domínios dele. */
   function escolhe(nome) {
     escolhido = nome
+    escolheArea("")
+  }
+
+  /**
+   * Mostra só um domínio do vault.
+   *
+   * @param nome domínio, ou vazio para todos
+   */
+  function escolheArea(nome) {
+    areaEscolhida = nome
     cursor = -1
     lista.contentY = 0
+    historico.contentY = 0
+  }
+
+  /**
+   * Passa ao domínio vizinho, contando "todos" como o primeiro. Sem domínios, passa
+   * ao vault vizinho.
+   *
+   * @param passo 1 para o próximo, -1 para o anterior
+   */
+  function avancaArea(passo) {
+    if (areas.length === 0) return avancaAba(passo)
+    var nomes = [""].concat(areas.map(function(area) { return area.nome }))
+    escolheArea(nomes[(nomes.indexOf(nomeDaArea) + passo + nomes.length) % nomes.length])
   }
 
   /**
@@ -108,7 +140,7 @@ Item {
     var linhas = gaveta ? concluidas : tarefas
     var proxima = cursor
     do proxima += passo
-    while (gaveta && proxima >= 0 && proxima < linhas.length && linhas[proxima].titulo !== "")
+    while (proxima >= 0 && proxima < linhas.length && linhas[proxima].titulo !== "")
     if (proxima < 0 || proxima >= linhas.length) return
     cursor = proxima
     ;(gaveta ? historico : lista).positionViewAtIndex(cursor, ListView.Contain)
@@ -128,7 +160,7 @@ Item {
    * @param passo 1 para baixo, -1 para cima
    */
   function reordenaCursor(passo) {
-    if (gaveta || cursor < 0 || cursor >= tarefas.length || tarefas[cursor].nivel > 0) return
+    if (gaveta || cursor < 0 || cursor >= tarefas.length || tarefas[cursor].titulo !== "" || tarefas[cursor].nivel > 0) return
     var destinos = Modelo.pontosDeSoltura(tarefas, cursor)
     var posicao = destinos.findIndex(function(ponto) { return ponto.linha === cursor })
     var destino = destinos[passo > 0 ? posicao + 2 : posicao - 1]
@@ -203,14 +235,16 @@ Item {
 
   QtObject {
     id: irAoFim
-    property string vault: ""
+    property string local: ""
+    property string arquivo: ""
     property int quantidade: 0
 
     /** Mostra a atividade recém-adicionada quando ela chega à lista. */
     function tenta() {
-      if (vault === "" || !painel.dominio || painel.dominio.nome !== vault || painel.tarefas.length <= quantidade) return
-      vault = ""
-      lista.positionViewAtEnd()
+      if (local === "" || painel.local !== local || painel.tarefas.length <= quantidade) return
+      var arquivos = painel.tarefas.map(function(tarefa) { return tarefa.arquivo })
+      local = ""
+      lista.positionViewAtIndex(arquivos.lastIndexOf(arquivo), ListView.Contain)
     }
   }
 
@@ -219,7 +253,7 @@ Item {
     anchors.fill: parent
     blocked: campo.activeFocus
     reorderable: true
-    onMoveRequested: function(dx, dy) { dy !== 0 ? painel.andaCursor(dy) : painel.avancaAba(dx) }
+    onMoveRequested: function(dx, dy) { dy !== 0 ? painel.andaCursor(dy) : painel.avancaArea(dx) }
     onTabRequested: function(direcao) { painel.avancaAba(direcao) }
     onActivateRequested: painel.acionaCursor()
     onReorderRequested: function(dy) { painel.reordenaCursor(dy) }
@@ -255,6 +289,25 @@ Item {
         }
       }
 
+      Flow {
+        width: parent.width
+        visible: painel.areas.length > 0
+        spacing: Commons.Style.spacing.sm
+
+        Repeater {
+          model: painel.areas
+
+          Button {
+            required property var modelData
+            text: Commons.I18n.formatNumber(modelData.emAndamento) + " " + modelData.nome
+            selected: painel.nomeDaArea === modelData.nome
+            foreground: painel.cor
+            fontSize: Commons.Style.font.bodySmall
+            onClicked: painel.escolheArea(selected ? "" : modelData.nome)
+          }
+        }
+      }
+
       Text {
         width: parent.width
         visible: text !== ""
@@ -286,29 +339,45 @@ Item {
           cacheBuffer: 100000
           model: painel.tarefas
 
-          delegate: Linha {
+          delegate: Item {
             id: item
             required property var modelData
             required property int index
             readonly property bool arrastada: painel.origem === index
+            readonly property bool ehTitulo: modelData.titulo !== ""
 
             width: ListView.view.width
-            texto: modelData.texto
-            concluida: modelData.concluida
-            nivel: modelData.nivel
-            destacada: arrastada || painel.cursor === index
+            height: ehTitulo ? nomeDoGrupo.implicitHeight : atividade.implicitHeight
             z: arrastada ? 1 : 0
-            solta: arrastada
             transform: Translate { y: item.arrastada ? arraste.deslocamento : 0 }
-            onAcionada: painel.alterna(modelData)
-            onLinkAberto: function(link) { painel.abreLink(link) }
+
+            Titulo {
+              id: nomeDoGrupo
+              visible: item.ehTitulo
+              width: parent.width
+              texto: item.modelData.titulo
+            }
+
+            Linha {
+              id: atividade
+              visible: !item.ehTitulo
+              width: parent.width
+              height: parent.height
+              texto: item.modelData.texto
+              concluida: item.modelData.concluida
+              nivel: item.modelData.nivel
+              destacada: item.arrastada || painel.cursor === item.index
+              solta: item.arrastada
+              onAcionada: painel.alterna(item.modelData)
+              onLinkAberto: function(link) { painel.abreLink(link) }
+            }
 
             DragHandler {
               id: arraste
               property real rolagemInicial: 0
               readonly property real deslocamento: activeTranslation.y + lista.contentY - rolagemInicial
               target: null
-              enabled: item.modelData.nivel === 0
+              enabled: !item.ehTitulo && item.modelData.nivel === 0
               xAxis.enabled: false
               cursorShape: active ? Qt.ClosedHandCursor : undefined
               onActiveChanged: {
@@ -361,7 +430,7 @@ Item {
             width: parent.width - mais.width - parent.spacing
             foreground: painel.cor
             maximumLength: 2000
-            placeholderText: painel.dominio ? painel.textos.t("nova").replace("%1", function() { return painel.dominio.nome }) : ""
+            placeholderText: painel.dominio ? painel.textos.t("nova").replace("%1", function() { return painel.nomeDaArea || painel.dominio.nome }) : ""
 
             readonly property var trecho: activeFocus ? Modelo.linkAberto(text, cursorPosition) : null
             readonly property bool completando: trecho !== null
@@ -476,7 +545,7 @@ Item {
 
             Button {
               id: contador
-              readonly property int quantidade: painel.dominio ? painel.dominio.concluidas : 0
+              readonly property int quantidade: painel.area ? painel.area.concluidas : (painel.dominio ? painel.dominio.concluidas : 0)
               anchors.left: parent.left
               text: painel.textos.t(quantidade === 1 ? "concluidos.um" : "concluidos.varios").replace("%1", Commons.I18n.formatNumber(quantidade))
               iconText: painel.gaveta ? "󰅀" : "󰅃"
@@ -492,7 +561,7 @@ Item {
               tooltipText: painel.textos.t("limpar")
               foreground: painel.cor
               enabled: painel.tarefas.some(function(tarefa) { return tarefa.concluida })
-              onClicked: painel.pede("limpar", [])
+              onClicked: painel.dados.envia(["limpar", "--", painel.local])
             }
           }
 
@@ -515,19 +584,14 @@ Item {
               required property int index
               readonly property bool ehTitulo: modelData.titulo !== ""
               width: ListView.view.width
-              height: ehTitulo ? titulo.implicitHeight + Commons.Style.spacing.lg * 2 : guardada.implicitHeight
+              height: ehTitulo ? cabecalho.implicitHeight : guardada.implicitHeight
 
-              Text {
-                id: titulo
+              Titulo {
+                id: cabecalho
                 visible: registro.ehTitulo
-                anchors.verticalCenter: parent.verticalCenter
-                x: Commons.Style.spacing.md
-                textFormat: Text.PlainText
-                text: registro.modelData.titulo
-                color: painel.cor
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.subtitle
-                font.bold: true
+                width: parent.width
+                texto: registro.modelData.titulo
+                interno: registro.modelData.interno
               }
 
               Linha {

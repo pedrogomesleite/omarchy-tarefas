@@ -3,6 +3,7 @@ import QtQuick
 import Quickshell
 import qs.Commons as Commons
 import qs.Ui
+import "Modelo.js" as Modelo
 
 /**
  * Ícone na barra, dono dos dados e do painel de atividades.
@@ -48,15 +49,17 @@ BarWidget {
   /**
    * Registra uma atividade pedida por outro programa.
    *
-   * @param dominio nome do vault, sem diferenciar maiúsculas
+   * @param dominio vault, ou vault e domínio separados por barra
    * @param texto descrição
    * @return "ok", ou o motivo da recusa
    */
   function adicionaPorFora(dominio, texto) {
-    var vault = armazem.dominios.find(function(d) { return d.nome.toLowerCase() === dominio.trim().toLowerCase() })
-    if (armazem.pronto && !vault) return "erro: dominio desconhecido"
+    var local = dominio.trim()
+    var vaults = [local, local.slice(0, Math.max(0, local.lastIndexOf("/")))].map(Modelo.simplifica)
+    var conhecido = armazem.dominios.some(function(vault) { return vaults.includes(Modelo.simplifica(vault.nome)) })
+    if (armazem.pronto && !conhecido) return "erro: dominio desconhecido"
     if (texto.trim() === "") return "erro: texto vazio"
-    armazem.envia(["adicionar", "--", vault ? vault.nome : dominio.trim(), texto], true)
+    armazem.envia(["adicionar", "--", local, texto], true)
     return "ok"
   }
 

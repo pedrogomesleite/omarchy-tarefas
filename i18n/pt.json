@@ -28,5 +28,7 @@
   "resolvida.concluir": "Marcar como concluída",
   "resolvida.falha": "Atividade não marcada",
   "resolvida.mudou": "Ela mudou ou já foi concluída. Confira no painel.",
-  "erro.notificacao": "Não foi possível mostrar a notificação."
+  "erro.notificacao": "Não foi possível mostrar a notificação.",
+  "geral": "Geral",
+  "erro.area_desconhecida": "Domínio não encontrado: %1"
 }

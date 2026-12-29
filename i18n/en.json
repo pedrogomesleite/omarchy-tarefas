@@ -28,5 +28,7 @@
   "resolvida.concluir": "Mark as completed",
   "resolvida.falha": "Task not marked",
   "resolvida.mudou": "It was changed or is already completed. Check the panel.",
-  "erro.notificacao": "Could not show the notification."
+  "erro.notificacao": "Could not show the notification.",
+  "geral": "General",
+  "erro.area_desconhecida": "Domain not found: %1"
 }
